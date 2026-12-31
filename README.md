@@ -15,4 +15,6 @@ keys; the defaults come from `viewer` in rutty's settings, which `src/settings.r
     cargo build --release
     ./ci.sh          # its checks
 
-No licence has been chosen yet.
+## License
+
+[BSD 3-Clause](LICENSE).

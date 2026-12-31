@@ -2,6 +2,7 @@
 name = "rutty-view"
 version = "0.1.0"
 edition = "2024"
+license = "BSD-3-Clause"
 description = "Picture viewer and video player for terminals with Kitty graphics"
 
 [dependencies]
