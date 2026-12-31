@@ -443,10 +443,13 @@ mod tests {
         c.correct(9.0); // standing still
         assert_eq!(c.now(), 5.0);
         c.run(true);
+        // It goes on meanwhile, on a busy computer by more than one would think.
+        let start = Instant::now();
+        let near = |now: f64, at: f64| now >= at - 1e-9 && now <= at + start.elapsed().as_secs_f64();
         c.correct(6.0);
-        assert!((c.now() - 6.0).abs() < 0.01);
+        assert!(near(c.now(), 6.0));
         c.correct(6.05);
-        assert!((c.now() - 6.005).abs() < 0.01);
+        assert!(near(c.now(), 6.005));
     }
 
     #[test]
