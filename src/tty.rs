@@ -162,9 +162,21 @@ impl Tty {
     }
 
     fn wait(&self, timeout: Duration) -> bool {
-        let mut p = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let t = libc::timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
-        unsafe { libc::ppoll(&mut p, 1, &t, std::ptr::null()) > 0 }
+        // poll() does not take /dev/tty on a Mac.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let fd = self.file.as_raw_fd();
+            let mut set: libc::fd_set = std::mem::zeroed();
+            libc::FD_SET(fd, &mut set);
+            let mut t = libc::timeval { tv_sec: timeout.as_secs() as _, tv_usec: timeout.subsec_micros() as _ };
+            libc::select(fd + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut t) > 0
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut p = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let t = libc::timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
+            unsafe { libc::ppoll(&mut p, 1, &t, std::ptr::null()) > 0 }
+        }
     }
 
     /// Keys pressed, waiting up to `timeout` for the first.
