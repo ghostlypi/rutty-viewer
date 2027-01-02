@@ -3,7 +3,7 @@
 //! notice a gap in sound far sooner than a late frame.
 use crate::video::{Clock, Input};
 use libloading::Library;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::io::Read;
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -37,6 +37,28 @@ pub struct Controls {
     pub muted: AtomicBool,
     /// Percent.
     pub volume: AtomicU32,
+    /// Both go for the last `Sound` that was started.
+    no_server: AtomicBool,
+    nothing: AtomicBool,
+}
+
+/// Why nothing is heard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Trouble {
+    None,
+    NoServer,
+    /// ffmpeg did not find any sound.
+    Nothing,
+}
+
+impl Controls {
+    pub fn trouble(&self) -> Trouble {
+        match (self.no_server.load(Relaxed), self.nothing.load(Relaxed)) {
+            (true, _) => Trouble::NoServer,
+            (_, true) => Trouble::Nothing,
+            _ => Trouble::None,
+        }
+    }
 }
 
 pub struct Sound {
@@ -45,18 +67,30 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub fn start(input: &Input, from: f64, controls: Arc<Controls>, clock: Arc<Mutex<Clock>>) -> Option<Sound> {
+    pub fn start(input: &Input, from: f64, controls: Arc<Controls>, clock: Arc<Mutex<Clock>>, name: &str) -> Option<Sound> {
         let args = ["-map", "0:a:0", "-f", "s16le", "-ar", "48000", "-ac", "2", "-"];
         let mut child = input.ffmpeg(from, &[], &args).ok()?;
-        controls.stop.store(false, Relaxed);
+        for b in [&controls.stop, &controls.no_server, &controls.nothing] {
+            b.store(false, Relaxed);
+        }
         let c = controls.clone();
+        let name = CString::new(name).unwrap_or_default();
         let thread = std::thread::spawn(move || {
             // Without a sound server the video still plays, by our own clock.
-            let _ = unsafe { play(child.stdout.take(), from, &c, &clock) };
+            match unsafe { play(child.stdout.take(), from, &c, &clock, &name) } {
+                None => c.no_server.store(true, Relaxed),
+                Some(0) if !c.stop.load(Relaxed) => c.nothing.store(true, Relaxed),
+                _ => {}
+            }
             let _ = child.kill();
             let _ = child.wait();
         });
         Some(Sound { controls, thread: Some(thread) })
+    }
+
+    /// All of it has been heard, or nothing ever will.
+    pub fn over(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 }
 
@@ -69,7 +103,8 @@ impl Drop for Sound {
     }
 }
 
-unsafe fn play(pcm: Option<impl Read>, from: f64, c: &Controls, clock: &Mutex<Clock>) -> Option<()> {
+/// Returns how many samples were played. `name` is what the volume control of the desktop shows.
+unsafe fn play(pcm: Option<impl Read>, from: f64, c: &Controls, clock: &Mutex<Clock>, name: &CString) -> Option<usize> {
     let mut pcm = pcm?;
     unsafe {
         let lib = Library::new("libpulse-simple.so.0").ok()?;
@@ -88,7 +123,7 @@ unsafe fn play(pcm: Option<impl Read>, from: f64, c: &Controls, clock: &Mutex<Cl
         let keep = |ms: u32| RATE / 1000 * ms * FRAME as u32;
         let buffering = Buffering { max: u32::MAX, target: keep(100), prebuf: u32::MAX, min_request: u32::MAX, fragment: u32::MAX };
         let mut err = 0;
-        let s = new(null(), c"rutty-view".as_ptr(), 1, null(), c"video".as_ptr(), &spec, null(), &buffering, &mut err);
+        let s = new(null(), c"rutty-view".as_ptr(), 1, null(), name.as_ptr(), &spec, null(), &buffering, &mut err);
         if s.is_null() {
             return None;
         }
@@ -127,6 +162,6 @@ unsafe fn play(pcm: Option<impl Read>, from: f64, c: &Controls, clock: &Mutex<Cl
             flush(s, &mut err);
         }
         free(s);
+        Some(written)
     }
-    Some(())
 }

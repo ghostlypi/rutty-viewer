@@ -1,4 +1,5 @@
-//! rutty-view: pictures and video in the terminal.
+//! rutty-view: pictures, video and music in the terminal.
+mod audio;
 mod decode;
 mod picture;
 mod settings;
@@ -12,16 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use tty::{Key, QUIT, RESIZED, Tty};
-use video::Input;
+use video::{Found, Input};
 
 const USAGE: &str = "Usage: rutty-view [options] <file or folder>...
 
-One picture is printed and stays in the scrollback. Videos, animations, folders and several
+One picture is printed and stays in the scrollback. Videos, music, animations, folders and several
 files open in the whole window. '-' reads a picture from standard input.
 
   -b, --browse        open a single picture in the whole window too, to zoom
   -i, --inline        print every picture
-  -l, --loop          repeat videos
+  -l, --loop          repeat videos and music
   -m, --mute          no sound
       --volume <n>    0 to 150 percent
       --decode <what> auto, cpu, amd, intel, nvidia or a device such as /dev/dri/renderD128
@@ -38,7 +39,8 @@ Pictures  Left Right  next, previous file, or move when zoomed in
           + - 0 1     zoom in, out, fit, actual size
 Video     Space       pause          Left Right  5 seconds
           .           next frame     Down Up     1 minute
-          m 9 0       mute, volume   Home l      start, repeat";
+          m 9 0       mute, volume   Home l      start, repeat
+Music     the same, without '.'. At the end comes the next one.";
 
 pub struct Options {
     browse: bool,
@@ -57,12 +59,15 @@ pub enum Exit {
     Quit,
     Next,
     Previous,
+    /// Music was heard to its end.
+    Ended,
 }
 
 enum Item {
     Picture(Picture),
     Animation(picture::Animation),
     Video(Input, video::Info),
+    Sound(Input, audio::Info),
 }
 
 /// Names go to the terminal, which would act on control characters in them.
@@ -77,6 +82,7 @@ fn fail(m: &str) -> ! {
 
 /// Still pictures that only ffmpeg can read.
 const FFMPEG_STILLS: [&str; 6] = ["avif", "heic", "heif", "jxl", "jp2", "psd"];
+const MUSIC: [&str; 16] = ["mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "aif", "aiff", "wma", "ape", "wv", "mka", "ac3"];
 const LISTED: [&str; 38] = [
     "png", "apng", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "qoi", "hdr", "pbm", "pgm", "ppm", "pnm",
     "svg", "svgz", "avif", "heic", "heif", "jxl", "jp2", "psd", "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpg", "mpeg", "ogv", "wmv", "flv",
@@ -98,7 +104,10 @@ fn open(path: &Path, o: &Options) -> Result<Item, String> {
             if FFMPEG_STILLS.contains(&&*extension(path)) {
                 return input.still().map(Item::Picture).map_err(named);
             }
-            Ok(Item::Video(input, info))
+            Ok(match info {
+                Found::Video(i) => Item::Video(input, i),
+                Found::Sound(i) => Item::Sound(input, i),
+            })
         }
     }
 }
@@ -240,7 +249,7 @@ fn main() {
         if f.is_dir() {
             folder = true;
             let inside = std::fs::read_dir(&f).unwrap_or_else(|e| fail(&format!("{}: {e}", clean(&f.to_string_lossy()))));
-            let mut inside: Vec<_> = inside.flatten().map(|e| e.path()).filter(|p| LISTED.contains(&&*extension(p)) && p.is_file()).collect();
+            let mut inside: Vec<_> = inside.flatten().map(|e| e.path()).filter(|p| (LISTED.contains(&&*extension(p)) || MUSIC.contains(&&*extension(p))) && p.is_file()).collect();
             inside.sort_by_cached_key(|p| natural(p));
             all.extend(inside);
         } else {
@@ -248,7 +257,7 @@ fn main() {
         }
     }
     if all.is_empty() {
-        fail(if folder { "no pictures or videos in there" } else { USAGE });
+        fail(if folder { "no pictures, videos or music in there" } else { USAGE });
     }
     let result = run(&all, folder, &mut o);
     drop(temp);
@@ -275,6 +284,11 @@ fn run(all: &[PathBuf], folder: bool, o: &mut Options) -> Result<(), String> {
                     }
                 }
                 Ok(Item::Video(i, _)) => print(&mut tty, &i.still()?)?,
+                // Its cover, if it has one.
+                Ok(Item::Sound(i, _)) => match i.still() {
+                    Ok(p) => print(&mut tty, &p)?,
+                    Err(_) => o.said.push(format!("{}: music without a cover, so there is nothing to print", clean(&path.to_string_lossy()))),
+                },
                 Err(e) => o.said.push(e),
             }
             if QUIT.load(Relaxed) {
@@ -292,9 +306,18 @@ fn run(all: &[PathBuf], folder: bool, o: &mut Options) -> Result<(), String> {
             Item::Picture(p) => look(&mut tty, path, &p, &place),
             Item::Animation(a) => video::animate(&mut tty, path, &a, many),
             Item::Video(i, info) => video::play(&mut tty, path, &i, &info, o, many),
+            Item::Sound(i, info) => audio::play(&mut tty, path, &i, &info, o, &place),
         });
         match done {
             Ok(Exit::Quit) => return Ok(()),
+            // On with the music, past the pictures of the album. After the last one we are done.
+            Ok(Exit::Ended) => match (at + 1..all.len()).find(|i| MUSIC.contains(&&*extension(&all[*i]))) {
+                Some(i) => {
+                    (at, bad) = (i, 0);
+                    continue;
+                }
+                None => return Ok(()),
+            },
             Ok(e) => (forward, bad) = (e == Exit::Next, 0),
             Err(e) if !many => return Err(e),
             Err(e) => {

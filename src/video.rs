@@ -30,6 +30,12 @@ pub struct Info {
     tagged: bool,
 }
 
+/// What is in a file.
+pub enum Found {
+    Video(Info),
+    Sound(crate::audio::Info),
+}
+
 const SAFE: [&str; 2] = ["-protocol_whitelist", "file,crypto,data"];
 
 impl Input {
@@ -48,7 +54,7 @@ impl Input {
         c.arg("-i").arg(&self.name).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
     }
 
-    pub fn probe(&self) -> Result<Info, String> {
+    pub fn probe(&self) -> Result<Found, String> {
         let out = Command::new("ffprobe")
             .args(["-v", "error", "-of", "json", "-show_streams", "-show_format"])
             .args(SAFE)
@@ -56,10 +62,11 @@ impl Input {
             .output()
             .map_err(|_| "this kind of file needs ffmpeg, which is not installed")?;
         let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        read_info(&j).ok_or_else(|| {
+        let found = read_info(&j).map(Found::Video).or_else(|| crate::audio::read_info(&j).map(Found::Sound));
+        found.ok_or_else(|| {
             let said = String::from_utf8_lossy(&out.stderr);
             let said = said.lines().next().and_then(|l| l.rsplit(": ").next()).unwrap_or("").to_owned();
-            if said.is_empty() { "no picture in that file".into() } else { clean(&said) }
+            if said.is_empty() { "no picture or sound in that file".into() } else { clean(&said) }
         })
     }
 
@@ -115,14 +122,17 @@ pub struct Clock {
 }
 
 impl Clock {
-    fn now(&self) -> f64 {
+    pub fn new() -> Clock {
+        Clock { at: 0.0, since: Some(Instant::now()) }
+    }
+    pub fn now(&self) -> f64 {
         self.at + self.since.map_or(0.0, |s| s.elapsed().as_secs_f64())
     }
-    fn set(&mut self, at: f64) {
+    pub fn set(&mut self, at: f64) {
         self.at = at;
         self.since = self.since.map(|_| Instant::now());
     }
-    fn run(&mut self, on: bool) {
+    pub fn run(&mut self, on: bool) {
         self.at = self.now();
         self.since = on.then(Instant::now);
     }
@@ -202,12 +212,12 @@ pub fn centre(size: Size, (w, h): (u32, u32)) -> String {
     format!("\x1b[{row};{col}H")
 }
 
-fn time(s: f64) -> String {
+pub fn time(s: f64) -> String {
     let s = s.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
-fn bar(done: f64, width: usize) -> String {
+pub fn bar(done: f64, width: usize) -> String {
     let n = (done.clamp(0.0, 1.0) * width as f64).round() as usize;
     "━".repeat(n) + &"─".repeat(width - n)
 }
@@ -216,7 +226,7 @@ pub fn play(tty: &mut Tty, path: &Path, input: &Input, info: &Info, o: &mut Opti
     tty.full_screen(true);
     let mut input = input.clone();
     let name = clean(&path.file_name().unwrap_or_default().to_string_lossy());
-    let clock = Arc::new(Mutex::new(Clock { at: 0.0, since: Some(Instant::now()) }));
+    let clock = Arc::new(Mutex::new(Clock::new()));
     let controls = Arc::new(Controls::default());
     controls.volume.store(o.volume, Relaxed);
     controls.muted.store(o.mute, Relaxed);
@@ -249,7 +259,7 @@ pub fn play(tty: &mut Tty, path: &Path, input: &Input, info: &Info, o: &mut Opti
         }
         clock.lock().unwrap().set(from);
         controls.paused.store(paused, Relaxed);
-        let _sound = info.sound.then(|| Sound::start(&input, from, controls.clone(), clock.clone())).flatten();
+        let _sound = info.sound.then(|| Sound::start(&input, from, controls.clone(), clock.clone(), &name)).flatten();
         let (mut index, mut ended, mut one) = (0u32, false, true); // `one`: show a frame even if paused
         let mut said = String::new();
         let mut seek = None;
